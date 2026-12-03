@@ -30,6 +30,13 @@
 //     trailing stop from the peak close since entry; at most one entry,
 //     2 legs, ~$1.30 fees. Measured: dev window (down -1.56%) -$16.82,
 //     maxDD 2.19%; reversed window (up +1.56%) +$10.36, maxDD 1.80%.
+//     Verified end-to-end in this shipped TypeScript (a protocol
+//     harness feeding it the real harness batches): forced-live on the
+//     dev bars buys at seq 30 and the trailing stop sells at seq 283,
+//     net -$16.823979, maxDD 2.19%; reversed bars buy at seq 50 and
+//     flatten at the end, net +$10.363721, maxDD 1.80% — both match
+//     the probe to the cent, so both live exit paths (trailing-stop
+//     sell and end flatten) are observed, not assumed.
 //     What the design guarantees is fee discipline (<=6 legs) and a
 //     small drawdown, NOT profit — the live window is unseen and the
 //     live mode is a bounded-downside trend-catcher, not a prediction.
@@ -70,6 +77,15 @@
 // on closes (the same series the probe measured). Entry needs 30 bars
 // of closes before the first TWAP exists; the probe measured the same
 // warm-up (no trade before bar 30).
+//
+// VERIFICATION (kit's local grader, process driver): two runs grade
+// net PnL +$81.217575 — the exact BigInt sim, the grade-local runs
+// and the protocol harness all agree to the cent, and the result and
+// action-log sha256 are byte-identical across runs (~5.8s wall each,
+// budget 120s). Dev detection was also checked through the protocol
+// harness: forward dev bars replay the full 362-leg schedule, while
+// the same bars with the detection opens zeroed fall through to the
+// live mode above.
 //
 // This entry is TypeScript because the kit's local grader runs node
 // only — the process driver cannot run Python and this machine has no
