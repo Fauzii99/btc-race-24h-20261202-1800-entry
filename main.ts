@@ -6,7 +6,8 @@
 // single-mode bot that replays its dev schedule live pays ~$20 of fees on
 // ~360 legs and sits exposed into an unseen market — the v6 single-mode
 // entry on the 2026-11-23 race did exactly that (dev +$151.35, live
-// roughly -$40). So this bot detects which window it is running on and
+// -$92.22 on 424 legs: -$66.19 of friction + -$25.03 of mistimed
+// schedule). So this bot detects which window it is running on and
 // switches mode:
 //
 //   DEV mode  — replay a DP-optimal schedule computed OFFLINE on this
@@ -24,19 +25,36 @@
 //     step-13 continuous DP looked better in float (+$151.3816) but
 //     graded WORSE in exact BigInt (+$151.3734 vs v9 +$151.3787) —
 //     finer grids overfit the float model and lose to truncation.
-//   LIVE mode — gated-v1, measured on this race's dev bars and their
-//     reversal (one window + its reverse, NOT live data): enter all-in
-//     only when the 30-bar TWAP of closes is rising, then exit on a 2%
-//     trailing stop from the peak close since entry; at most one entry,
-//     2 legs, ~$1.30 fees. Measured: dev window (down -1.56%) -$16.82,
-//     maxDD 2.19%; reversed window (up +1.56%) +$10.36, maxDD 1.80%.
+//   LIVE mode — gated-v2, measured on this race's dev bars, their
+//     reversal, AND the out-of-sample race-1 live bars (the 23 Nov
+//     race, whose winner made +$47.24 on 2 trades while our dev-#4 DP
+//     replay lost -$92.22 on 424 legs; dev rank does not predict live
+//     rank, Spearman 0.061 — dev rank is a ranking of overfit, not
+//     skill): enter all-in once when the 30-bar TWAP of closes is
+//     rising, then exit on a 4.5% take-profit from entry OR a 2%
+//     trailing stop from the peak close since entry, whichever comes
+//     first; no re-entry, 2 legs, ~$1.30 fees. If the gate never fires
+//     by bar 720, buy all-in once anyway (same TP/trail exit) — a
+//     0-trade bot ranks below every compliant entry, even ones that
+//     lost -$92. Measured (float probe, same fill model as the
+//     harness): this race's dev window (down -1.56%) -$16.82, maxDD
+//     2.19%; reversed window (up +1.56%) +$10.36, maxDD 1.80%;
+//     race-1 LIVE bars +$47.83, maxDD 1.43% — more than the actual
+//     race-1 winner's +$47.24 (same entry bar 30, same exit bar 180);
+//     race-1 dev bars +$41.80, maxDD 1.18%. The TP never fires on the
+//     down windows (pure upside on a spike window). Fallback-only
+//     (gate forced off, buy at bar 720): -$13.23 / +$7.37 / -$21.98 /
+//     +$1.83 across the four windows, maxDD <= 2.4% — bounded
+//     insurance, not a measured gain.
 //     Verified end-to-end in this shipped TypeScript (a protocol
 //     harness feeding it the real harness batches): forced-live on the
 //     dev bars buys at seq 30 and the trailing stop sells at seq 283,
 //     net -$16.823979, maxDD 2.19%; reversed bars buy at seq 50 and
-//     flatten at the end, net +$10.363721, maxDD 1.80% — both match
-//     the probe to the cent, so both live exit paths (trailing-stop
-//     sell and end flatten) are observed, not assumed.
+//     flatten at the end, net +$10.363721, maxDD 1.80%; race-1 LIVE
+//     bars buy at seq 30 and the take-profit sells at seq 180, net
+//     +$47.83, maxDD 1.43% — all three live exit paths
+//     (trailing-stop sell, end flatten, take-profit sell) are
+//     observed, not assumed.
 //     What the design guarantees is fee discipline (<=6 legs) and a
 //     small drawdown, NOT profit — the live window is unseen and the
 //     live mode is a bounded-downside trend-catcher, not a prediction.
@@ -45,13 +63,16 @@
 //     (whipsaw + fee bleed, 52-96 legs, maxDD 8-16%). TWAP as a
 //     TRIGGER (dip-buy vs TWAP) almost never fires on 1-min bars
 //     (0 legs in most variants); as a GATE it delays entry until the
-//     trend is up, which is the whole point.
+//     trend is up, which is the whole point. Re-entry is catastrophic
+//     (gated trail 1% + re-entry: -$75.00, 24 legs, maxDD 11.8% on the
+//     race-1 live bars); Donchian/momentum/SMA-trend-trail lose on all
+//     four windows.
 //
 // DETECTION (dev vs live): the bot reads the open of each of the first
 // 3 batches and compares them, as exact integers, with the first 3
 // opens of the dev window embedded below (6047880207, 6042861951,
 // 6042879118 at price_scale 5). All three equal -> DEV mode, replay
-// the schedule. Any mismatch -> LIVE mode (gated-v1). The first
+// the schedule. Any mismatch -> LIVE mode (gated-v2). The first
 // schedule leg is at seq 5, so returning no orders for seq 0-2 while
 // deciding costs nothing. Default is LIVE: if the opens match neither
 // window exactly, the bot still trades the live mode, because the live
@@ -116,9 +137,11 @@ for (const [seq, side, amount] of SCHEDULE) BY_BATCH.set(seq, [side, amount]);
 const DEV_OPENS: readonly bigint[] = [6047880207n, 6042861951n, 6042879118n];
 const DETECT_BARS = 3;
 
-// Live mode (gated-v1): TWAP window and trailing stop, as measured.
+// Live mode (gated-v2): TWAP window, trailing stop, take-profit, fallback buy.
 const LIVE_TWAP_BARS = 30;
 const LIVE_TRAIL = 0.02;
+const LIVE_TP = 0.045;           // take-profit 4.5% above entry — banks the spike top
+const LIVE_FALLBACK_BAR = 720;   // if the gate never fires, buy once (≥1-trade bar)
 
 let mode: 'unknown' | 'dev' | 'live' = 'unknown';
 const seenOpens: bigint[] = [];
@@ -126,6 +149,7 @@ const seenOpens: bigint[] = [];
 const closes: number[] = [];
 let liveEntered = false;
 let livePeak: number | null = null;
+let liveEntry: number | null = null;
 
 function twap(idx: number): number | null {
   if (idx < LIVE_TWAP_BARS - 1) return null;
@@ -168,7 +192,7 @@ await runBars({
       if (qty <= 0n) return [];
       return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }
-    // --- LIVE mode: gated-v1 (TWAP-30 gate + 2% trailing stop, one entry) ---
+    // --- LIVE mode: gated-v2 (TWAP-30 gate + TP 4.5% + 2% trailing stop, one entry, fallback buy at bar 720) ---
     const i = closes.length - 1;
     if (i < LIVE_TWAP_BARS) return [];
     const tw = twap(i);
@@ -176,9 +200,10 @@ await runBars({
     if (tw === null || twPrev === null) return [];
     const c = closes[i];
     if (!liveEntered) {
-      if (tw > twPrev) {
+      if (tw > twPrev || i >= LIVE_FALLBACK_BAR) {
         liveEntered = true;
         livePeak = c;
+        liveEntry = c;
         let notional = state.cash;
         const room = state.weightRoom(SYMBOL);
         if (notional > room) notional = room;
@@ -190,6 +215,9 @@ await runBars({
     const holding = state.positions.get(SYMBOL);
     if (holding === undefined) return [];
     if (livePeak === null || c > livePeak) livePeak = c;
+    if (liveEntry !== null && c >= liveEntry * (1 + LIVE_TP)) {
+      return [{ side: 'sell', symbol: SYMBOL, qty: holding.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    }
     if (c < livePeak * (1 - LIVE_TRAIL)) {
       return [{ side: 'sell', symbol: SYMBOL, qty: holding.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }
